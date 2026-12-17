@@ -20,7 +20,9 @@ on:
 jobs:
   build:
     name: Build x86_64 for macOS 12
-    runs-on: macos-13
+    # macos-13 已于 2025-12-04 退役；退役标签不会报错，只会无限排队。
+    # macos-15-intel 是目前 GitHub 唯一的 Intel(x86_64) runner，支持到 2027-11。
+    runs-on: macos-15-intel
     timeout-minutes: 45
 
     env:
@@ -33,6 +35,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Select Xcode 16.4
+        run: |
+          # 锁定 Xcode 16.4 (SDK 15.5 / Swift 6.1)。镜像默认就是它，但显式钉住，
+          # 避免以后默认版本切到 26.x 后重演旧 Swift 运行时崩溃。
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app
+          fi
+          xcodebuild -version
+          swift --version
+
       - name: Show toolchain
         run: |
           sw_vers
@@ -43,9 +55,8 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          # mbedtls 3.6.4 由 tailrtc/scripts/build_mbedtls_min.sh 从源码下载编译，只需 cmake
           brew install cmake
-          # mbedtls@3 是 tailrtc 的硬依赖
-          brew install mbedtls@3 || brew install mbedtls
 
       - name: Apply macOS 12 compatibility patch
         run: |
