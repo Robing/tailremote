@@ -1,0 +1,103 @@
+name: Build macOS 12 Intel (unofficial)
+
+# 非官方构建：上游 TailRemote 要求 Apple Silicon + macOS 13+，只发布 arm64 dmg。
+# 这条 workflow 在 GitHub 的 Intel runner 上打补丁并交叉编译出可在 macOS 12.3+ (x86_64)
+# 运行的版本，供 Intel Mac 使用。
+#
+# 产物未公证、未签名，下载后需手动执行：
+#   xattr -dr com.apple.quarantine TailRemote.app
+#
+# macOS 12 上缺失的功能：远程声音、开机自启、锁屏输入注入。
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: "macOS 部署目标"
+        required: false
+        default: "12.3"
+
+jobs:
+  build:
+    name: Build x86_64 for macOS 12
+    runs-on: macos-13
+    timeout-minutes: 45
+
+    env:
+      DEPLOY_TARGET: ${{ inputs.deploy_target || '12.3' }}
+      # 关键：锁定旧工具链。新 SDK 产出的 Swift 泛型元数据，macOS 12 自带的
+      # libswiftCore.dylib (Swift 5.7) 无法解析，会在启动时 SIGSEGV。
+      MACOSX_DEPLOYMENT_TARGET: ${{ inputs.deploy_target || '12.3' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          echo "--- Xcode ---"
+          xcode-select -p
+          xcrun --show-sdk-version
+          swift --version
+
+      - name: Install build dependencies
+        run: |
+          brew install cmake
+          # mbedtls@3 是 tailrtc 的硬依赖
+          brew install mbedtls@3 || brew install mbedtls
+
+      - name: Apply macOS 12 compatibility patch
+        run: |
+          python3 .github/patches/macos12-intel.py .
+
+      - name: Verify patch applied
+        run: |
+          echo "--- Package.swift platforms ---"
+          grep -n "platforms" macos/Package.swift
+          echo "--- build.sh platform_version ---"
+          grep -n "platform_version" macos/build.sh
+          echo "--- Info.plist ---"
+          grep -A1 "LSMinimumSystemVersion" macos/Packaging/Info.plist
+
+      - name: Build mbedtls minimal
+        run: |
+          # 构建脚本默认按 13.0 编；显式压到部署目标
+          MACOSX_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
+            ./tailrtc/scripts/build_mbedtls_min.sh
+
+      - name: Build TailRemote.app
+        run: |
+          cd macos
+          # 跳过 WebRTC xcframework 依赖（仅测试/基准用，arm64-only）
+          export TAILREMOTE_SKIP_WEBRTC=1
+          export ARCH=x86_64
+          export SIGN_IDENTITY=-
+          ./build.sh --release
+
+      - name: Verify binary
+        run: |
+          APP=macos/.build/TailRemote.app
+          echo "--- 架构 ---"
+          lipo -info "$APP/Contents/MacOS/TailRemote"
+          echo "--- 部署目标 / SDK ---"
+          otool -l "$APP/Contents/MacOS/TailRemote" \
+            | grep -A3 LC_BUILD_VERSION | head -8
+          echo "--- 签名 ---"
+          codesign -dv "$APP" 2>&1 | head -5
+          echo "--- 动态库依赖 (确认无 arm64-only 依赖) ---"
+          otool -L "$APP/Contents/MacOS/TailRemote" | head -20
+
+      - name: Package
+        run: |
+          cd macos/.build
+          zip -qry TailRemote-macos12-x86_64.zip TailRemote.app
+          ls -lh TailRemote-macos12-x86_64.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TailRemote-macos12-x86_64
+          path: macos/.build/TailRemote-macos12-x86_64.zip
+          if-no-files-found: error
+          retention-days: 14

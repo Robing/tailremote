@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""
+macOS 12 (Intel x86_64) 兼容补丁 —— 在 CI 里对 tailremote 源码做最小改动，使其能以
+macOS 12.3 为部署目标编译并运行。
+
+上游要求 macOS 13+，原因有三类：
+  A. Package/构建目标写死 13.0
+  B. ScreenCaptureKit 音频捕获 API (capturesAudio 等) —— macOS 13+
+  C. SMAppService (开机自启 / 锁屏输入守护进程) —— macOS 13+
+
+补丁策略：不动架构，只在 macOS 12 上「关掉」B、C 两类功能并降级部署目标。
+功能代价：macOS 12 上没有远程声音、没有开机自启、没有锁屏输入注入。
+
+用法：python3 .github/patches/macos12-intel.py <仓库根目录>
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+MACOS = ROOT / "macos"
+SOURCES = MACOS / "Sources" / "TailRemote"
+
+# 降级后的部署目标。12.3 是 ScreenCaptureKit 引入的版本，低于它连屏幕捕获都没有。
+DEPLOY_TARGET = "12.3"
+
+changes: list[str] = []
+
+
+def edit(path: Path, old: str, new: str, label: str, *, required: bool = True) -> None:
+    """精确替换一段文本。找不到锚点即报错，避免静默漏改。"""
+    if not path.exists():
+        raise SystemExit(f"[FATAL] 文件不存在: {path}")
+    text = path.read_text()
+    if old not in text:
+        msg = f"[MISS] {label}: 未找到锚点\n  file: {path}\n  anchor: {old[:120]!r}"
+        if required:
+            raise SystemExit(msg)
+        print(f"  (skip) {label}")
+        return
+    if text.count(old) > 1:
+        raise SystemExit(f"[AMBIGUOUS] {label}: 锚点出现 {text.count(old)} 次\n  file: {path}")
+    path.write_text(text.replace(old, new, 1))
+    changes.append(label)
+    print(f"  [ok] {label}")
+
+
+print(f"仓库根目录: {ROOT}")
+print(f"部署目标降级为 macOS {DEPLOY_TARGET}\n")
+
+# ---------------------------------------------------------------- A. 部署目标
+print("A. 部署目标")
+
+edit(
+    MACOS / "Package.swift",
+    "platforms: [.macOS(.v13)],",
+    f'platforms: [.macOS("{DEPLOY_TARGET}")],',
+    "Package.swift: platforms .v13 -> .v12.3",
+)
+
+edit(
+    MACOS / "build.sh",
+    '-Xlinker -platform_version -Xlinker macos -Xlinker 13.0 -Xlinker "$sdk_version"',
+    f'-Xlinker -platform_version -Xlinker macos -Xlinker {DEPLOY_TARGET} -Xlinker "$sdk_version"',
+    "build.sh: -platform_version 13.0 -> 12.3",
+)
+
+edit(
+    MACOS / "Packaging" / "Info.plist",
+    "<key>LSMinimumSystemVersion</key>\n    <string>13.0</string>",
+    f"<key>LSMinimumSystemVersion</key>\n    <string>{DEPLOY_TARGET}</string>",
+    "Info.plist: LSMinimumSystemVersion 13.0 -> 12.3",
+)
+
+# 12 上没有 NSAudioCaptureUsageDescription 对应的能力，删掉避免弹无意义授权框
+plist = MACOS / "Packaging" / "Info.plist"
+text = plist.read_text()
+text = re.sub(
+    r"\s*<key>NSAudioCaptureUsageDescription</key>\s*<string>.*?</string>",
+    "",
+    text,
+    flags=re.S,
+)
+plist.write_text(text)
+changes.append("Info.plist: 移除 NSAudioCaptureUsageDescription")
+print("  [ok] Info.plist: 移除 NSAudioCaptureUsageDescription")
+
+# ------------------------------------------------- B. ScreenCaptureKit 音频
+print("\nB. ScreenCaptureKit 音频捕获 (macOS 13+)")
+
+AUDIO = SOURCES / "Media" / "TailRTCBackend+Audio.swift"
+
+# B1. SCStreamOutputType.audio 是 macOS 13+，回调里加可用性判断
+edit(
+    AUDIO,
+    "    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {\n"
+    "        guard type == .audio,",
+    "    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {\n"
+    "        guard #available(macOS 13.0, *), type == .audio,",
+    "Audio: SCStreamOutputType.audio 加 #available 守卫",
+)
+
+# B2. 整个系统音频捕获任务包进 #available
+edit(
+    AUDIO,
+    "        hasAudio = true\n"
+    "        guard useSystemAudioCapture, systemAudioCaptureTask == nil else { return }\n"
+    "        let output = TailRTCSystemAudioOutput { [weak self] pcm in\n"
+    "            self?.pushAudioPCM(pcm, hostTime: 0)\n"
+    "        }\n"
+    "        systemAudioOutput = output\n"
+    "        systemAudioCaptureTask = Task {",
+    "        hasAudio = true\n"
+    "        guard useSystemAudioCapture, systemAudioCaptureTask == nil else { return }\n"
+    "        // 系统音频捕获依赖 SCStreamConfiguration.capturesAudio (macOS 13+)\n"
+    "        guard #available(macOS 13.0, *) else {\n"
+    '            NSLog("TailRemote: system audio capture unavailable on this macOS version")\n'
+    "            hasAudio = false\n"
+    "            return\n"
+    "        }\n"
+    "        let output = TailRTCSystemAudioOutput { [weak self] pcm in\n"
+    "            self?.pushAudioPCM(pcm, hostTime: 0)\n"
+    "        }\n"
+    "        systemAudioOutput = output\n"
+    "        systemAudioCaptureTask = Task {",
+    "Audio: enableAudioPipeline 加 macOS 13 可用性守卫",
+)
+
+# B3. 停止捕获里的 removeStreamOutput(type: .audio) 同样是 13+
+edit(
+    AUDIO,
+    "    private func stopSystemAudioCapture() {\n"
+    "        let output = systemAudioOutput",
+    "    private func stopSystemAudioCapture() {\n"
+    "        guard #available(macOS 13.0, *) else {\n"
+    "            systemAudioCaptureTask = nil\n"
+    "            systemAudioOutput = nil\n"
+    "            return\n"
+    "        }\n"
+    "        let output = systemAudioOutput",
+    "Audio: stopSystemAudioCapture 加 macOS 13 可用性守卫",
+)
+
+# ------------------------------------------------------- C. SMAppService
+print("\nC. SMAppService (macOS 13+)")
+
+DAEMON = SOURCES / "Platform" / "PrivilegedInputDaemon.swift"
+
+# C1. 把 socketDirectory / socketPath 从 enum 里挪出来 —— 它们是纯常量，不需要
+#     SMAppService，放在被 @available 标记的类型里会连带要求 connectLocked() 也加守卫。
+edit(
+    DAEMON,
+    "    static let plistName = \"com.reddawn.tailremote.daemon.plist\"\n"
+    "    nonisolated static let socketDirectory = \"/var/run/tailremote\"\n"
+    "    nonisolated static let socketPath = \"/var/run/tailremote/input.sock\"\n"
+    "\n"
+    "    static var service: SMAppService {\n"
+    "        SMAppService.daemon(plistName: plistName)\n"
+    "    }\n"
+    "\n"
+    "    static var isEnabled: Bool {\n"
+    "        service.status == .enabled\n"
+    "    }\n"
+    "\n"
+    "    static func setEnabled(_ enabled: Bool) throws {",
+    "    static let plistName = \"com.reddawn.tailremote.daemon.plist\"\n"
+    "\n"
+    "    static var service: SMAppService {\n"
+    "        SMAppService.daemon(plistName: plistName)\n"
+    "    }\n"
+    "\n"
+    "    static var isEnabled: Bool {\n"
+    "        service.status == .enabled\n"
+    "    }\n"
+    "\n"
+    "    static func setEnabled(_ enabled: Bool) throws {",
+    "Daemon: 从 PrivilegedDaemonService 中移除 socket 常量",
+)
+
+# 紧接着在 enum 之前插入一个不带可用性限制的常量 enum，供所有调用点无条件使用
+edit(
+    DAEMON,
+    "/// Manages the embedded SMAppService LaunchDaemon used to inject HID events on the macOS Lock Screen.\n"
+    "@MainActor\n"
+    "enum PrivilegedDaemonService {",
+    "/// Socket paths shared by the client and the root daemon. Kept outside\n"
+    "/// `PrivilegedDaemonService` so callers on macOS 12 can use them without\n"
+    "/// availability guards.\n"
+    "enum PrivilegedDaemonSocket {\n"
+    "    nonisolated static let directory = \"/var/run/tailremote\"\n"
+    "    nonisolated static let path = \"/var/run/tailremote/input.sock\"\n"
+    "}\n"
+    "\n"
+    "/// Manages the embedded SMAppService LaunchDaemon used to inject HID events on the macOS Lock Screen.\n"
+    "@available(macOS 13.0, *)\n"
+    "@MainActor\n"
+    "enum PrivilegedDaemonService {",
+    "Daemon: 新增 PrivilegedDaemonSocket 并标记 PrivilegedDaemonService 为 macOS 13+",
+)
+
+# 三个 socket 常量引用点改用新 enum
+edit(
+    DAEMON,
+    "        let path = PrivilegedDaemonService.socketPath\n"
+    "        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)",
+    "        let path = PrivilegedDaemonSocket.path\n"
+    "        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)",
+    "Daemon: connectLocked() 改用 PrivilegedDaemonSocket.path",
+)
+
+edit(
+    DAEMON,
+    "        let dir = PrivilegedDaemonService.socketDirectory\n"
+    "        mkdir(dir, 0o755)",
+    "        let dir = PrivilegedDaemonSocket.directory\n"
+    "        mkdir(dir, 0o755)",
+    "Daemon: run() 改用 PrivilegedDaemonSocket.directory",
+)
+
+edit(
+    DAEMON,
+    "        let path = PrivilegedDaemonService.socketPath\n"
+    "        unlink(path)",
+    "        let path = PrivilegedDaemonSocket.path\n"
+    "        unlink(path)",
+    "Daemon: run() 改用 PrivilegedDaemonSocket.path",
+)
+
+# C3. HubViewModel 的两处状态读取
+HUB = SOURCES / "UI" / "HubViewModel.swift"
+
+edit(
+    HUB,
+    "            launchAtLogin = SMAppService.mainApp.status == .enabled\n"
+    "            lockScreenAccess = PrivilegedDaemonService.isEnabled",
+    "            if #available(macOS 13.0, *) {\n"
+    "                launchAtLogin = SMAppService.mainApp.status == .enabled\n"
+    "                lockScreenAccess = PrivilegedDaemonService.isEnabled\n"
+    "            } else {\n"
+    "                launchAtLogin = false\n"
+    "                lockScreenAccess = false\n"
+    "            }",
+    "HubViewModel: refreshLocal() 的 SMAppService/daemon 状态加守卫",
+)
+
+edit(
+    HUB,
+    "            do {\n"
+    "                if enabled { try SMAppService.mainApp.register() }\n"
+    "                else { try await SMAppService.mainApp.unregister() }\n"
+    "            } catch {",
+    "            do {\n"
+    "                if #available(macOS 13.0, *) {\n"
+    "                    if enabled { try SMAppService.mainApp.register() }\n"
+    "                    else { try await SMAppService.mainApp.unregister() }\n"
+    "                }\n"
+    "            } catch {",
+    "HubViewModel: setLaunchAtLogin() 加可用性守卫",
+)
+
+edit(
+    HUB,
+    "            do {\n"
+    "                try PrivilegedDaemonService.setEnabled(enabled)\n"
+    "            } catch {",
+    "            do {\n"
+    "                if #available(macOS 13.0, *) {\n"
+    "                    try PrivilegedDaemonService.setEnabled(enabled)\n"
+    "                }\n"
+    "            } catch {",
+    "HubViewModel: setLockScreenAccess() 加可用性守卫",
+)
+
+# C4. App.swift 启动时自动注册登录项
+APP = SOURCES / "App.swift"
+
+edit(
+    APP,
+    "        if !uiTestMode && !defaults.bool(forKey: \"ConfiguredLoginItem\") {\n"
+    "            let loginItem = SMAppService.mainApp",
+    "        if #available(macOS 13.0, *), !uiTestMode && !defaults.bool(forKey: \"ConfiguredLoginItem\") {\n"
+    "            let loginItem = SMAppService.mainApp",
+    "App.swift: 登录项自动注册加可用性守卫",
+)
+
+# C5. HostController 的 status 字典 —— 先算成局部变量，避免在 [String: Any] 字面量里
+#     塞闭包产生类型歧义。
+HOST = SOURCES / "HostController.swift"
+
+edit(
+    HOST,
+    "        let permissions = PlatformPermissions.status()\n"
+    "        let localLANs = WakeOnLAN.activeLANInterfaces()\n"
+    "        var status: [String: Any] = [",
+    "        let permissions = PlatformPermissions.status()\n"
+    "        let localLANs = WakeOnLAN.activeLANInterfaces()\n"
+    "        var launchAtLoginEnabled = false\n"
+    "        if #available(macOS 13.0, *) {\n"
+    "            launchAtLoginEnabled = SMAppService.mainApp.status == .enabled\n"
+    "        }\n"
+    "        var status: [String: Any] = [",
+    "HostController: 提取 launchAtLoginEnabled 局部变量",
+)
+
+edit(
+    HOST,
+    '            "launchAtLogin": SMAppService.mainApp.status == .enabled,',
+    '            "launchAtLogin": launchAtLoginEnabled,',
+    "HostController: status 字典改用局部变量",
+)
+
+print(f"\n共应用 {len(changes)} 处补丁:")
+for c in changes:
+    print(f"  - {c}")
+print("\n完成。macOS 12 上失去的能力: 远程声音、开机自启、锁屏输入注入。")
