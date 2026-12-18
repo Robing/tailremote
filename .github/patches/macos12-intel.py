@@ -509,6 +509,21 @@ edit(
     "MainWindow: 去掉 [NSAttributedString.Key: Any] 属性字典桥接",
 )
 
+# F. 关键：去掉 -disable-preallocated-instantiation-caches。
+#    release 构建脚本会自动探测并加上这个 frontend flag，它让编译器把每个一致性
+#    GenericWitnessTable 的 PrivateData 指针写成 null（延迟实例化缓存放到全局）。
+#    macOS 13+ 的 Swift 5.8+ 运行时支持 null（getCache 里有判空分支），但 macOS 12
+#    自带的 Swift 5.7 运行时 getNondependentWitnessTable() 直接解引用 PrivateData，
+#    读到 0x0 —— 这就是本次在 _getWitnessTable 反复 SIGSEGV 的根因（NSAppearance.Name
+#    桥接、NSAttributedString.Key 桥接、TailHTTPServer: Actor 见证表全是同一个坑）。
+#    去掉该 flag 后编译器会正常发射预分配缓存，旧运行时就不崩了。
+edit(
+    MACOS / "build.sh",
+    "        -disable-preallocated-instantiation-caches \\\n",
+    "",
+    "build.sh: 移除 -disable-preallocated-instantiation-caches（旧运行时 PrivateData 不判空）",
+)
+
 # D5. 注入 shim 文件（SwiftPM 会自动编译 Sources/TailRemote 下的新文件）
 COMPAT_FILE = SOURCES / "CompatMacOS12.swift"
 COMPAT_FILE.write_text(
