@@ -316,7 +316,7 @@ print("\nD. macOS 13+ 标准库 / 系统 API")
 # （调用点分散在十几处、且 Duration 出现在属性/参数类型上），统一替换成注入的 shim：
 #   Duration                      -> CompatDuration
 #   Task.sleep(for:)              -> compatSleep(_:)
-#   OSAllocatedUnfairLock         -> CompatUnfairLock
+#   OSAllocatedUnfairLock         -> 按 State 类型分开的非泛型锁类（见 D3/D5）
 #   URL.appending(path:)          -> URL.appendingPathComponent(_:)
 
 SWIFT_FILES = sorted(SOURCES.rglob("*.swift"))
@@ -350,8 +350,69 @@ sub_files(
     files=[SOURCES / "TSAccess.swift"],
 )
 
-# D3. OSAllocatedUnfairLock（os 框架，macOS 13+）-> 自带的 NSLock 包装
-sub_files(r"OSAllocatedUnfairLock\(", "CompatUnfairLock(", 6, "OSAllocatedUnfairLock -> CompatUnfairLock")
+# D3. OSAllocatedUnfairLock（os 框架，macOS 13+）
+#     不能用一个 `CompatUnfairLock<State>` 泛型类当替身：本 app 其它地方没有任何泛型类型，
+#     Swift 6.1 编出来的泛型类元数据在 macOS 12 的 libswiftCore 上会崩在
+#     _swift_getGenericMetadata（泛型上下文指针为空）。改成 5 个按 State 写死的非泛型锁类。
+TRANSFER = SOURCES / "Platform" / "PlatformTransfer.swift"
+PACER = SOURCES / "TailHTTP.swift"
+
+# State 类型原本是 private 嵌套结构，文件级锁类引用它们需要放宽到 internal
+edit(
+    TRANSFER,
+    "    private struct DirReservationEntry {",
+    "    struct DirReservationEntry {",
+    "PlatformTransfer: DirReservationEntry 放宽为 internal",
+)
+edit(
+    TRANSFER,
+    "    private struct ProbedFolderEntry {",
+    "    struct ProbedFolderEntry {",
+    "PlatformTransfer: ProbedFolderEntry 放宽为 internal",
+)
+edit(
+    TRANSFER,
+    "    private struct CacheState {",
+    "    struct CacheState {",
+    "PlatformTransfer: CacheState 放宽为 internal",
+)
+edit(
+    PACER,
+    "    private struct State {",
+    "    struct State {",
+    "HTTPTransferPacer: State 放宽为 internal",
+)
+
+sub_files(
+    r"OSAllocatedUnfairLock\(initialState: CacheState\(\)\)",
+    "CompatCacheStateLock()",
+    1,
+    "PlatformTransfer: cacheLock -> CompatCacheStateLock",
+)
+sub_files(
+    r"OSAllocatedUnfairLock\(initialState: State\(\)\)",
+    "CompatPacerStateLock()",
+    1,
+    "TailHTTP: state -> CompatPacerStateLock",
+)
+sub_files(
+    r"OSAllocatedUnfairLock\(initialState: VideoStats\(\)\)",
+    "CompatVideoStatsLock()",
+    1,
+    "TailRTCBackend: statsLock -> CompatVideoStatsLock",
+)
+sub_files(
+    r"OSAllocatedUnfairLock\(initialState: UInt64\(0\)\)",
+    "CompatUInt64Lock(initialState: 0)",
+    1,
+    "TailRTCBackend: livenessLock -> CompatUInt64Lock",
+)
+sub_files(
+    r"OSAllocatedUnfairLock\(initialState: false\)",
+    "CompatBoolLock(initialState: false)",
+    2,
+    "released / pacerActive -> CompatBoolLock",
+)
 
 # D4. URL.appending(path:) 是 macOS 13+（settings.json 的两处引用）
 sub_files(
@@ -374,6 +435,10 @@ COMPAT_FILE.write_text(
 //   - Task.sleep(for:)
 //   - OSAllocatedUnfairLock
 // and back them with macOS 10.15+ primitives (Task.sleep(nanoseconds:), NSLock).
+//
+// NOTE: everything here is deliberately non-generic. A generic `CompatUnfairLock<State>`
+// class crashes on macOS 12's libswiftCore in _swift_getGenericMetadata at startup,
+// because the generic context of the compiler-emitted class descriptor comes out empty.
 
 /// Stand-in for Swift's `Duration` (macOS 13+).
 struct CompatDuration: Sendable, Equatable {
@@ -393,16 +458,68 @@ func compatSleep(_ duration: CompatDuration) async throws {
     try await Task.sleep(nanoseconds: duration.nanoseconds)
 }
 
-/// Stand-in for `OSAllocatedUnfairLock` (macOS 13+).
-final class CompatUnfairLock<State>: @unchecked Sendable {
-    private var state: State
+/// Non-generic stand-in for `OSAllocatedUnfairLock<PlatformTransfer.CacheState>`.
+final class CompatCacheStateLock: @unchecked Sendable {
+    private var state = PlatformTransfer.CacheState()
     private let lock = NSLock()
 
-    init(initialState: State) {
+    func withLock<R>(_ body: (inout PlatformTransfer.CacheState) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&state)
+    }
+}
+
+/// Non-generic stand-in for `OSAllocatedUnfairLock<HTTPTransferPacer.State>`.
+final class CompatPacerStateLock: @unchecked Sendable {
+    private var state = HTTPTransferPacer.State()
+    private let lock = NSLock()
+
+    func withLock<R>(_ body: (inout HTTPTransferPacer.State) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&state)
+    }
+}
+
+/// Non-generic stand-in for `OSAllocatedUnfairLock<TailRTCSession.VideoStats>`.
+final class CompatVideoStatsLock: @unchecked Sendable {
+    private var state = TailRTCSession.VideoStats()
+    private let lock = NSLock()
+
+    func withLock<R>(_ body: (inout TailRTCSession.VideoStats) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&state)
+    }
+}
+
+/// Non-generic stand-in for `OSAllocatedUnfairLock<Bool>`.
+final class CompatBoolLock: @unchecked Sendable {
+    private var state: Bool
+    private let lock = NSLock()
+
+    init(initialState: Bool) {
         self.state = initialState
     }
 
-    func withLock<R>(_ body: (inout State) throws -> R) rethrows -> R {
+    func withLock<R>(_ body: (inout Bool) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&state)
+    }
+}
+
+/// Non-generic stand-in for `OSAllocatedUnfairLock<UInt64>`.
+final class CompatUInt64Lock: @unchecked Sendable {
+    private var state: UInt64
+    private let lock = NSLock()
+
+    init(initialState: UInt64) {
+        self.state = initialState
+    }
+
+    func withLock<R>(_ body: (inout UInt64) throws -> R) rethrows -> R {
         lock.lock()
         defer { lock.unlock() }
         return try body(&state)
