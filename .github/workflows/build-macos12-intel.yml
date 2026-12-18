@@ -55,8 +55,13 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          # mbedtls 3.6.4 由 tailrtc/scripts/build_mbedtls_min.sh 从源码下载编译，只需 cmake
-          brew install cmake
+          # mbedtls 3.6.4 由 tailrtc/scripts/build_mbedtls_min.sh 从源码下载编译，只需 cmake。
+          # runner 镜像已预装 cmake，直接复用；只有在缺失时才走 brew（brew 会自动更新，可能极慢）。
+          if command -v cmake >/dev/null 2>&1; then
+            cmake --version
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cmake
+          fi
 
       - name: Apply macOS 12 compatibility patch
         run: |
