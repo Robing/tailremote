@@ -422,6 +422,61 @@ sub_files(
     "URL.appending(path:) -> appendingPathComponent()",
 )
 
+# E. 避免把「非 class 的 Swift 结构体数组/集合」桥接给 Objective-C。
+#    macOS 12 自带的 Swift 5.7 运行时处理 Swift 6.1 编译器为 NSAppearance.Name /
+#    URLResourceKey 等导入类型生成的 synthesized retroactive conformance 时，会在
+#    swift_conformsToProtocol -> _getWitnessTable 里解引用空指针（SIGSEGV at 0x0）。
+#    触发条件是 ObjC API 遍历桥接后的 Swift 数组、运行时去查元素类型的
+#    _ObjectiveCBridgeable witness；改成不经过数组桥接的等价写法即可绕开。
+
+# E1. HubTheme.isDark：bestMatch(from: [.darkAqua, .aqua]) 会把 [NSAppearance.Name]
+#     桥接成 NSArray 交给 -[NSAppearance bestMatchFromAppearancesWithNames:]，启动即崩。
+edit(
+    SOURCES / "UI" / "MainWindowComponents.swift",
+    "    static func isDark(_ appearance: NSAppearance) -> Bool {\n"
+    "        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua\n"
+    "    }",
+    "    static func isDark(_ appearance: NSAppearance) -> Bool {\n"
+    "        // macOS 12 + Swift 6.1: bestMatch(from: [NSAppearance.Name]) bridges a Swift\n"
+    "        // array of structs to NSArray, which crashes the old runtime inside\n"
+    "        // swift_conformsToProtocol. Read the appearance name string directly instead.\n"
+    '        appearance.name.rawValue.lowercased().contains("dark")\n'
+    "    }",
+    "HubTheme.isDark: 不走 [NSAppearance.Name] 数组桥接",
+)
+
+# E2. pruneOldClipboardFiles：contentsOfDirectory(includingPropertiesForKeys: [.contentModificationDateKey])
+#     和 resourceValues(forKeys: [.contentModificationDateKey]) 都是 [URLResourceKey] 数组桥接。
+edit(
+    TRANSFER,
+    "        guard let items = try? FileManager.default.contentsOfDirectory(\n"
+    "            at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles\n"
+    "        ) else { return }",
+    "        guard let items = try? FileManager.default.contentsOfDirectory(\n"
+    "            at: dir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles\n"
+    "        ) else { return }",
+    "PlatformTransfer: contentsOfDirectory 去掉 [URLResourceKey] 桥接",
+)
+edit(
+    TRANSFER,
+    "            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast",
+    "            let mtime = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date) ?? .distantPast",
+    "PlatformTransfer: resourceValues(forKeys:) -> attributesOfItem",
+)
+
+# E3. validateLocalDirectoryURL：resourceValues(forKeys: [.isPackageKey]) -> NSWorkspace.isFilePackage
+edit(
+    SOURCES / "Platform" / "DropTargetProbe.swift",
+    "        if rejectPackages,\n"
+    "           (try? canonical.resourceValues(forKeys: [.isPackageKey]))?.isPackage == true {\n"
+    "            return nil\n"
+    "        }",
+    "        if rejectPackages, NSWorkspace.shared.isFilePackage(atPath: canonical.path) {\n"
+    "            return nil\n"
+    "        }",
+    "DropTargetProbe: resourceValues(isPackageKey) -> NSWorkspace.isFilePackage",
+)
+
 # D5. 注入 shim 文件（SwiftPM 会自动编译 Sources/TailRemote 下的新文件）
 COMPAT_FILE = SOURCES / "CompatMacOS12.swift"
 COMPAT_FILE.write_text(
