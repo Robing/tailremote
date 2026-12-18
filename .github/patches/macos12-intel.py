@@ -477,6 +477,38 @@ edit(
     "DropTargetProbe: resourceValues(isPackageKey) -> NSWorkspace.isFilePackage",
 )
 
+# E4. MainWindow.render：NSAttributedString(string:attributes:) 会把
+#     [NSAttributedString.Key: Any] 字典桥接成 NSDictionary，键的桥接同样会走
+#     swift_conformsToProtocol -> 旧运行时崩溃。改成直接设置按钮 title/font/颜色。
+edit(
+    SOURCES / "UI" / "MainWindow.swift",
+    "        let checkboxAttrs: [NSAttributedString.Key: Any] = [\n"
+    "            .font: NSFont.systemFont(ofSize: 12.5),\n"
+    "            .foregroundColor: NSColor.secondaryLabelColor\n"
+    "        ]\n"
+    '        remoteUnlockCheckbox.attributedTitle = NSAttributedString(string: lang.t("footer.remoteUnlock"), attributes: checkboxAttrs)\n'
+    "        remoteUnlockCheckbox.state = state.lockScreenAccess ? .on : .off\n"
+    '        remoteUnlockCheckbox.toolTip = lang.t("footer.remoteUnlockHelp")\n'
+    "\n"
+    '        launchAtLoginCheckbox.attributedTitle = NSAttributedString(string: lang.t("footer.launchAtLogin"), attributes: checkboxAttrs)\n'
+    "        launchAtLoginCheckbox.state = state.launchAtLogin ? .on : .off",
+    "        // macOS 12 + Swift 6.1: NSAttributedString(string:attributes:) bridges\n"
+    "        // [NSAttributedString.Key: Any] to NSDictionary, which crashes the old runtime\n"
+    "        // inside swift_conformsToProtocol. Style the buttons directly instead.\n"
+    "        let checkboxFont = NSFont.systemFont(ofSize: 12.5)\n"
+    '        remoteUnlockCheckbox.title = lang.t("footer.remoteUnlock")\n'
+    "        remoteUnlockCheckbox.font = checkboxFont\n"
+    "        remoteUnlockCheckbox.contentTintColor = NSColor.secondaryLabelColor\n"
+    "        remoteUnlockCheckbox.state = state.lockScreenAccess ? .on : .off\n"
+    '        remoteUnlockCheckbox.toolTip = lang.t("footer.remoteUnlockHelp")\n'
+    "\n"
+    '        launchAtLoginCheckbox.title = lang.t("footer.launchAtLogin")\n'
+    "        launchAtLoginCheckbox.font = checkboxFont\n"
+    "        launchAtLoginCheckbox.contentTintColor = NSColor.secondaryLabelColor\n"
+    "        launchAtLoginCheckbox.state = state.launchAtLogin ? .on : .off",
+    "MainWindow: 去掉 [NSAttributedString.Key: Any] 属性字典桥接",
+)
+
 # D5. 注入 shim 文件（SwiftPM 会自动编译 Sources/TailRemote 下的新文件）
 COMPAT_FILE = SOURCES / "CompatMacOS12.swift"
 COMPAT_FILE.write_text(
