@@ -8,8 +8,9 @@ macOS 12.3 为部署目标编译并运行。
   B. ScreenCaptureKit 音频捕获 API (capturesAudio 等) —— macOS 13+
   C. SMAppService (开机自启 / 锁屏输入守护进程) —— macOS 13+
 
-补丁策略：不动架构，只在 macOS 12 上「关掉」B、C 两类功能并降级部署目标。
-功能代价：macOS 12 上没有远程声音、没有开机自启、没有锁屏输入注入。
+补丁策略：不动架构，B 类功能关闭；C 类在 macOS 12 上改用传统 LaunchDaemon 安装方式
+（/Library/LaunchDaemons + launchctl bootstrap，仍复用 --daemon 守护进程本体）。
+功能代价：macOS 12 上没有远程声音、没有开机自启；远程解锁可用。
 
 用法：python3 .github/patches/macos12-intel.py <仓库根目录>
 """
@@ -238,7 +239,7 @@ edit(
     "                lockScreenAccess = PrivilegedDaemonService.isEnabled\n"
     "            } else {\n"
     "                launchAtLogin = false\n"
-    "                lockScreenAccess = false\n"
+    "                lockScreenAccess = CompatPrivilegedDaemonService.isEnabled\n"
     "            }",
     "HubViewModel: refreshLocal() 的 SMAppService/daemon 状态加守卫",
 )
@@ -266,9 +267,11 @@ edit(
     "            do {\n"
     "                if #available(macOS 13.0, *) {\n"
     "                    try PrivilegedDaemonService.setEnabled(enabled)\n"
+    "                } else {\n"
+    "                    try CompatPrivilegedDaemonService.setEnabled(enabled)\n"
     "                }\n"
     "            } catch {",
-    "HubViewModel: setLockScreenAccess() 加可用性守卫",
+    "HubViewModel: setLockScreenAccess() 加可用性守卫（macOS 12 走 CompatPrivilegedDaemonService）",
 )
 
 # C4. App.swift 启动时自动注册登录项
@@ -632,7 +635,138 @@ final class CompatUInt64Lock: @unchecked Sendable {
 changes.append("注入 Sources/TailRemote/CompatMacOS12.swift")
 print("  [ok] 注入 Sources/TailRemote/CompatMacOS12.swift")
 
+# ------------------------------------------------- G. 远程解锁（锁屏输入注入）
+print("\nG. 远程解锁: macOS 12 的传统 LaunchDaemon 安装方式")
+
+# SMAppService.daemon 是 macOS 13+ API，但它本质只是「注册 bundle 内嵌的
+# Contents/Library/LaunchDaemons/com.reddawn.tailremote.daemon.plist，以 root 运行」。
+# macOS 12 上改用等价的老办法：把同一份任务写成 /Library/LaunchDaemons 下的 plist，
+# 用 launchctl bootstrap system 加载；需要管理员权限时弹出系统授权对话框
+# （osascript do shell script ... with administrator privileges）。
+# 守护进程本体（--daemon 入口、socket、root 注入逻辑）完全复用，不做改动。
+COMPAT_DAEMON = r'''import Foundation
+
+/// macOS 12 fallback for `SMAppService.daemon`: registers the bundled executable
+/// (`--daemon`) as a classic root LaunchDaemon under /Library/LaunchDaemons.
+/// Installing/removing asks for administrator rights via the standard system
+/// authorization dialog (osascript `do shell script ... with administrator privileges`).
+enum CompatPrivilegedDaemonService {
+    static let label = "com.reddawn.tailremote.daemon"
+    static let plistPath = "/Library/LaunchDaemons/com.reddawn.tailremote.daemon.plist"
+
+    static var isEnabled: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: plistPath)
+            && fm.fileExists(atPath: PrivilegedDaemonSocket.path)
+    }
+
+    static func setEnabled(_ enabled: Bool) throws {
+        if enabled {
+            try install()
+        } else {
+            try uninstall()
+        }
+    }
+
+    private static func install() throws {
+        let exe = Bundle.main.executableURL?.resolvingSymlinksInPath().path
+            ?? "/Applications/TailRemote.app/Contents/MacOS/TailRemote"
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>\(label)</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>\(xmlEscaped(exe))</string>
+                <string>--daemon</string>
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <true/>
+        </dict>
+        </plist>
+        """
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("com.reddawn.tailremote.daemon.plist")
+        try plist.write(to: tmp, atomically: true, encoding: .utf8)
+        let script = [
+            "/bin/mkdir -p /Library/LaunchDaemons",
+            "/bin/cp \(shellQuoted(tmp.path)) \(shellQuoted(plistPath))",
+            "/usr/sbin/chown root:wheel \(shellQuoted(plistPath))",
+            "/bin/chmod 644 \(shellQuoted(plistPath))",
+            "/bin/launchctl bootout system/\(label) >/dev/null 2>&1 || true",
+            "/bin/launchctl enable system/\(label) >/dev/null 2>&1 || true",
+            "/bin/launchctl bootstrap system \(shellQuoted(plistPath))",
+        ].joined(separator: "\n")
+        try runPrivileged(script)
+        try? FileManager.default.removeItem(at: tmp)
+        // Give launchd a moment to spawn the daemon and create its socket.
+        var ready = false
+        for _ in 0..<30 {
+            if isEnabled { ready = true; break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        if !ready {
+            throw NSError(domain: label, code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Launch daemon did not start; check Console for com.reddawn.tailremote.daemon",
+            ])
+        }
+    }
+
+    private static func uninstall() throws {
+        let script = [
+            "/bin/launchctl bootout system/\(label) >/dev/null 2>&1 || true",
+            "/bin/rm -f \(shellQuoted(plistPath))",
+            "/bin/rm -f \(shellQuoted(PrivilegedDaemonSocket.path))",
+        ].joined(separator: "\n")
+        try runPrivileged(script)
+    }
+
+    private static func runPrivileged(_ shellScript: String) throws {
+        let escaped = shellScript
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let source = "do shell script \"\(escaped)\" with administrator privileges"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", source]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let message = String(data: errData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw NSError(domain: label, code: Int(proc.terminationStatus), userInfo: [
+                NSLocalizedDescriptionKey: message.isEmpty ? "Administrator authorization failed" : message,
+            ])
+        }
+    }
+
+    private static func shellQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func xmlEscaped(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+}
+'''
+(SOURCES / "CompatDaemonMacOS12.swift").write_text(COMPAT_DAEMON)
+changes.append("注入 Sources/TailRemote/CompatDaemonMacOS12.swift（传统 LaunchDaemon 安装/卸载）")
+print("  [ok] 注入 Sources/TailRemote/CompatDaemonMacOS12.swift")
+
 print(f"\n共应用 {len(changes)} 处补丁:")
 for c in changes:
     print(f"  - {c}")
-print("\n完成。macOS 12 上失去的能力: 远程声音、开机自启、锁屏输入注入。")
+print("\n完成。macOS 12 上失去的能力: 远程声音、开机自启（锁屏输入注入已用传统 LaunchDaemon 方案补回）。")

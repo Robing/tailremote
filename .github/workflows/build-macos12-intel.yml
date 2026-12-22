@@ -7,7 +7,8 @@ name: Build macOS 12 Intel (unofficial)
 # 产物未公证、未签名，下载后需手动执行：
 #   xattr -dr com.apple.quarantine TailRemote.app
 #
-# macOS 12 上缺失的功能：远程声音、开机自启、锁屏输入注入。
+# macOS 12 上缺失的功能：远程声音、开机自启。
+# 远程解锁（锁屏输入注入）在 macOS 12 上通过传统 LaunchDaemon 方式提供。
 
 on:
   workflow_dispatch:
@@ -75,6 +76,9 @@ jobs:
           grep -n "platform_version" macos/build.sh
           echo "--- Info.plist ---"
           grep -A1 "LSMinimumSystemVersion" macos/Packaging/Info.plist
+          echo "--- macOS 12 daemon shim ---"
+          ls -l macos/Sources/TailRemote/CompatDaemonMacOS12.swift
+          grep -n "CompatPrivilegedDaemonService" macos/Sources/TailRemote/UI/HubViewModel.swift
 
       - name: Build mbedtls minimal
         run: |
